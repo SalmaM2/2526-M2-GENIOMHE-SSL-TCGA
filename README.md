@@ -1,6 +1,9 @@
 # 2526-m2geniomhe-SSL-tcga
 
 ## Ressources 
+### Project description
+* Document:
+* Slides: 
 ### Data 
 TCGA: data are available [here](https://drive.google.com/drive/folders/1U4I8qabkJ_Oo6l1CmBLvju2uY54gCSdM?usp=sharing)
 ### Gene set enrichment score / Pathway score computation
