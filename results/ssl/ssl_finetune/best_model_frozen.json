@@ -1,0 +1,18 @@
+{
+  "mode": "frozen",
+  "label_col": "y",
+  "num_classes": 19,
+  "epochs": 50,
+  "batch_size": 128,
+  "lr": 0.001,
+  "head_hidden": 256,
+  "dropout": 0.3,
+  "seed": 42,
+  "best": {
+    "proportion": 0.8,
+    "run": 3,
+    "mode": "frozen",
+    "acc": 0.9408410548823949,
+    "f1_macro": 0.9365861044870909
+  }
+}

@@ -1,0 +1,16 @@
+{
+    "input_dim": 19882,
+    "pathway_dim": 658,
+    "hidden1": 1024,
+    "hidden2": 512,
+    "proj_dim": 128,
+    "dropout": 0.3,
+    "mask_ratio": 0.4,
+    "alpha": 1.0,
+    "beta": 0.3,
+    "gamma": 0.1,
+    "temperature": 0.5,
+    "epochs": 100,
+    "batch_size": 64,
+    "lr": 0.001
+}

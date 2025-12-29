@@ -1,0 +1,7 @@
+expr_path: c:\Users\salma\OneDrive\Desktop\GENIOMHE\AI\2526-m2geniomhe-SSL-tcga\dataset\mRNA_coding.omics.parquet
+label_path: c:\Users\salma\OneDrive\Desktop\GENIOMHE\AI\2526-m2geniomhe-SSL-tcga\dataset\label.parquet
+merged_shape: (9349, 19897)
+n_genes_total: 19887
+pca_top_genes: 5000
+label_for_color: cancer_type
+n_missing_caseID_in_labels_dropped: 0

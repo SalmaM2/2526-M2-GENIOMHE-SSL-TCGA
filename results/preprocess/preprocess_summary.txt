@@ -1,0 +1,10 @@
+expr_path: c:\Users\salma\OneDrive\Desktop\GENIOMHE\AI\2526-m2geniomhe-SSL-tcga\dataset\mRNA_coding.omics.parquet
+label_path: c:\Users\salma\OneDrive\Desktop\GENIOMHE\AI\2526-m2geniomhe-SSL-tcga\dataset\label.parquet
+merged_shape: (9349, 19897)
+n_genes: 19887
+missing_rate_before_fill: 0.0
+missing_rate_after_fill: 0.0
+label_col: cancer_type
+train/val/test sizes: 6544/935/1870
+scaler_kind: standard
+scaler_path: c:\Users\salma\OneDrive\Desktop\GENIOMHE\AI\2526-m2geniomhe-SSL-tcga\results\preprocess\scaler.joblib
