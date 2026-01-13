@@ -34,7 +34,6 @@ def _ensure_dir(p: Path) -> None:
 
 def _make_caseid_from_cases(labels: pd.DataFrame, cases_col: str = "cases") -> pd.Series:
     """
-    Replicates your Colab logic:
     caseID is the middle token between pipes in 'cases'
     e.g. "mRNA|TCGA-XX-YYYY-...|mRNA_coding|..." -> "TCGA-XX-YYYY-..."
     """
@@ -75,7 +74,7 @@ def run_eda(
         raise ValueError(f"Expression parquet must contain 'caseID'. Found: {list(X.columns)[:20]} ...")
 
     # -------------------
-    # 2) Build caseID in labels (Colab logic)
+    # 2) Build caseID in labels
     # -------------------
     Y = Y.copy()
     if "caseID" not in Y.columns:
@@ -86,13 +85,13 @@ def run_eda(
         Y = Y.dropna(subset=["caseID"])
 
     # -------------------
-    # 3) Merge on caseID (inner join)
+    # 3) Merge on caseID
     # -------------------
     merged = X.merge(Y, on="caseID", how="inner", suffixes=("_expr", "_label"))
     merged_shape = merged.shape
 
     # -------------------
-    # 4) Identify gene columns (same idea as your Colab)
+    # 4) Identify gene columns
     # -------------------
     gene_cols = [c for c in X.columns if isinstance(c, str) and c.startswith("ENSG")]
     if len(gene_cols) == 0:
@@ -175,7 +174,7 @@ def run_eda(
         f.write(f"label_for_color: {label_for_color}\n")
         f.write(f"n_missing_caseID_in_labels_dropped: {n_missing}\n")
 
-    # Return objects so main can display them (only once, under main's control)
+    # Return objects
     return {
         "merged_shape": merged_shape,
         "df_head": merged.head(3),
