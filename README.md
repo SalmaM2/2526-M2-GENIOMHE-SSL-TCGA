@@ -3,6 +3,7 @@
 # Self-Supervised Learning for Cancer Type Classification from TCGA data
 
 Student: Salma Mbarki
+
 Master 2 GENIOMHE-AI, Univ. Évry Paris-Saclay.
 
 ## Abstract
@@ -13,16 +14,6 @@ In this project, we propose a biologically informed self-supervised learning (SS
 
 ---
 
-## Project Objectives
-The objectives of this project are:
-
-- Explore the structure and distribution of TCGA transcriptomic data
-- Build a supervised baseline model for cancer type classification
-- Learn biologically meaningful representations using self-supervised learning
-- Evaluate the impact of SSL compared to baseline in terms of performance improvement
-- Provide a fully reproducible and modular pipeline
-
----
 
 ## Dataset
 - **Modality**: RNAseq data (gene expression data)
@@ -34,7 +25,7 @@ The objectives of this project are:
   (`mRNA_coding.omics.parquet`, `label.parquet`)  
   → available [here](https://drive.google.com/drive/folders/15dTheuyfsoQ3sBDTzt-EadyM6XkcZbK-?usp=drive_link)
 
-- **Pathway gene set database (KEGG / MSigDB)**  
+**Pathway gene set database (KEGG)**  
   (`kegg2025.gmt`)  
   → available [here](https://drive.google.com/drive/folders/1r6rO3cRmiXugFeTD_fvsPCuin1l5Oy1R?usp=drive_link)
 
@@ -108,7 +99,7 @@ E2 -.-> E3
 
 ## Repository Structure
 ```text
-.
+
 ├── data/
 │   ├── raw/
 │   ├── processed/
@@ -134,8 +125,8 @@ E2 -.-> E3
 
 Clone the repository and set up the Python environment:
 ```bash
-git clone --branch salma-branch https://github.com/ai4precision-medicine/2526-m2geniomhe-SSL-tcga.git
-cd 2526-m2geniomhe-SSL-tcga
+git clone https://github.com/SalmaM2/2526-M2-GENIOMHE-SSL-TCGA.git
+cd 2526-M2-GENIOMHE-SSL-TCGA
 
 python -m venv venv
 source venv/bin/activate  # Linux / macOS
@@ -182,13 +173,13 @@ Two experimental settings are supported during this step:
 
 - **Experiment A (Hybrid SSL)**  
   The encoder is pretrained using a combination of self-supervised objectives:
-  (i) a **masked reconstruction loss**, encouraging recovery of masked gene expression values,
-  (ii) a **contrastive representation alignment loss**, promoting consistency between gene-level and pathway-level representations, and
+  (i) a masked reconstruction loss, encouraging recovery of masked gene expression values,
+  (ii) a contrastive representation alignment loss, promoting consistency between gene-level and pathway-level representations, and
   (iii) a lightweight regularization term.  
   This setting combines local reconstruction with global biological structure.
 
 - **Experiment B (Reconstruction-only SSL)**
-  The encoder is pretrained using **only a masked reconstruction objective**, corresponding to a pure **Masked Autoencoder (MAE)** formulation.
+  The encoder is pretrained using only a masked reconstruction objective, corresponding to a pure Masked Autoencoder (MAE) formulation.
   Contrastive and auxiliary losses are disabled, allowing isolation of the contribution of reconstruction-based self-supervision.
 
 Both experiments use the same encoder architecture and training data, and differ only in the self-supervised loss formulation.
@@ -227,11 +218,11 @@ python src/visualize_final.py
 
 *Assessment of main SSL strategy*
 
-We first evaluate the impact of self-supervised pretraining based on pathway activity prediction, combining a masked reconstruction objective (MAE-like) and a contrastive alignment loss during SSL pretraining (Experiment A).
+We first evaluate the impact of self-supervised pretraining based on pathway activity prediction, combining a masked reconstruction objective and a contrastive alignment loss during SSL pretraining (Experiment A).
 
 Performance is evaluated on downstream multi-class cancer type classification using TCGA samples, under varying proportions of labeled training data. Results are reported in terms of mean test accuracy and macro-averaged F1 score, averaged over multiple runs.
 
-Key observations (Experiment A):
+Key observations :
 
 SSL-based models (both frozen and unfrozen encoder variants) consistently outperform the supervised baseline when the amount of labeled data is limited.
 
