@@ -1,7 +1,20 @@
 # src/baseline.py
+"""
+Baseline model for the TCGA SSL project.
 
-import os
+This script trains a standard MLP classifier on fractions of the
+fine-tuning dataset and evaluates performance on the held-out test set.
+
+Purpose:
+- Provide a supervised baseline
+- Serve as a comparison point for SSL experiments
+"""
+
+from __future__ import annotations
+
 from pathlib import Path
+import json
+import random
 
 import numpy as np
 import pandas as pd
@@ -15,11 +28,43 @@ from sklearn.model_selection import StratifiedShuffleSplit
 from sklearn.metrics import accuracy_score, f1_score
 
 
-# -------------------------
-# Model: 2 hidden layers + dropout only
-# -------------------------
+# ---------------------------------------------------------------------
+# Reproducibility utilities
+# ---------------------------------------------------------------------
+def set_seed(seed: int) -> None:
+    """
+    Set random seeds for reproducibility.
+
+    Ensures deterministic:
+    - NumPy operations
+    - Python random
+    - Torch CPU / CUDA ops (best effort)
+    """
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    torch.cuda.manual_seed_all(seed)
+
+
+# ---------------------------------------------------------------------
+# Model definition
+# ---------------------------------------------------------------------
 class MLP(nn.Module):
-    def __init__(self, input_dim: int, num_classes: int, hidden1: int = 1024, hidden2: int = 512, dropout: float = 0.3):
+    """
+    Simple MLP baseline:
+    - 2 hidden layers
+    - ReLU activations
+    - Dropout regularization
+    """
+
+    def __init__(
+        self,
+        input_dim: int,
+        num_classes: int,
+        hidden1: int = 1024,
+        hidden2: int = 512,
+        dropout: float = 0.3,
+    ):
         super().__init__()
         self.net = nn.Sequential(
             nn.Linear(input_dim, hidden1),
@@ -33,59 +78,65 @@ class MLP(nn.Module):
             nn.Linear(hidden2, num_classes),
         )
 
-    def forward(self, x):
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
         return self.net(x)
 
 
-# -------------------------
-# Helpers
-# -------------------------
-def _ensure_dir(p: Path):
+# ---------------------------------------------------------------------
+# Helper functions
+# ---------------------------------------------------------------------
+def _ensure_dir(p: Path) -> None:
     p.mkdir(parents=True, exist_ok=True)
 
 
 def _build_Xy(df: pd.DataFrame, label_col: str):
     """
-    Build numeric X and integer y from a dataframe.
-    Fixes your error by removing non-numeric columns (e.g., caseID).
+    Build numeric feature matrix X and integer labels y from dataframe.
+
+    Notes:
+    - Non-numeric columns (caseID, cancer_type, etc.) are dropped
+    - Features are assumed to be already scaled
     """
     if label_col not in df.columns:
-        raise ValueError(f"label_col='{label_col}' not found in df columns: {list(df.columns)[:20]} ...")
+        raise ValueError(
+            f"Label column '{label_col}' not found. "
+            f"Columns: {list(df.columns)[:20]}"
+        )
 
-    # Drop meta columns + label column
+    # Drop metadata and label columns
     X_df = df.drop(columns=["caseID", "cancer_type", label_col], errors="ignore")
 
-    # Keep ONLY numeric columns (prevents numpy.object_ -> torch error)
+    # Keep numeric columns only
     X_df = X_df.select_dtypes(include=[np.number])
 
-    # Convert to float32 explicitly
     X = X_df.to_numpy(dtype=np.float32)
 
-    # Ensure labels are integer-coded
     y_raw = df[label_col].to_numpy()
     if np.issubdtype(y_raw.dtype, np.number):
         y = y_raw.astype(np.int64)
     else:
-        # Safety: if somehow y is not numeric
         y, _ = pd.factorize(y_raw)
         y = y.astype(np.int64)
 
     return X, y
 
 
-def _single_run_train_eval(
+def _train_and_evaluate(
     X_train: torch.Tensor,
     y_train: torch.Tensor,
     X_test: torch.Tensor,
     y_test: torch.Tensor,
     num_classes: int,
-    epochs: int = 30,
-    lr: float = 5e-4,
-    batch_size: int = 64,
-    dropout: float = 0.3,
-    hidden1: int = 1024,
-    hidden2: int = 512,
+    epochs: int,
+    lr: float,
+    batch_size: int,
+    dropout: float,
+    hidden1: int,
+    hidden2: int,
 ):
+    """
+    Train a single MLP and evaluate on the test set.
+    """
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
     model = MLP(
@@ -96,61 +147,64 @@ def _single_run_train_eval(
         dropout=dropout,
     ).to(device)
 
-    X_train = X_train.to(device)
-    y_train = y_train.to(device)
-    X_test = X_test.to(device)
-    y_test = y_test.to(device)
+    loader = DataLoader(
+        TensorDataset(X_train.to(device), y_train.to(device)),
+        batch_size=batch_size,
+        shuffle=True,
+    )
 
-    loader = DataLoader(TensorDataset(X_train, y_train), batch_size=batch_size, shuffle=True)
-
-    opt = optim.Adam(model.parameters(), lr=lr)
+    optimizer = optim.Adam(model.parameters(), lr=lr)
     loss_fn = nn.CrossEntropyLoss()
 
     model.train()
     for _ in range(epochs):
         for xb, yb in loader:
-            opt.zero_grad()
-            logits = model(xb)
-            loss = loss_fn(logits, yb)
+            optimizer.zero_grad()
+            loss = loss_fn(model(xb), yb)
             loss.backward()
-            opt.step()
+            optimizer.step()
 
     model.eval()
     with torch.no_grad():
-        pred = model(X_test).argmax(dim=1).cpu().numpy()
+        preds = model(X_test.to(device)).argmax(dim=1).cpu().numpy()
 
     y_true = y_test.cpu().numpy()
-    acc = accuracy_score(y_true, pred)
-    f1m = f1_score(y_true, pred, average="macro")
+
+    acc = accuracy_score(y_true, preds)
+    f1m = f1_score(y_true, preds, average="macro")
 
     return acc, f1m, model
 
 
-# -------------------------
-# Main entry point
-# -------------------------
+# ---------------------------------------------------------------------
+# Main baseline logic
+# ---------------------------------------------------------------------
 def run_baseline(
-    finetune_path,
-    test_path,
-    label_col="y",
-    proportions=None,
-    repeats=3,
-    epochs=30,
-    lr=5e-4,
-    batch_size=64,
-    dropout=0.3,
-    hidden1=1024,
-    hidden2=512,
-    random_state=42,
-    out_dir="data/results/baseline",
-):
+    finetune_path: str | Path,
+    test_path: str | Path,
+    out_dir: str | Path,
+    label_col: str = "y",
+    proportions: list[float] | None = None,
+    repeats: int = 3,
+    epochs: int = 30,
+    lr: float = 5e-4,
+    batch_size: int = 64,
+    dropout: float = 0.3,
+    hidden1: int = 1024,
+    hidden2: int = 512,
+    random_state: int = 42,
+) -> dict:
     """
-    Train baseline MLP on fractions of FINETUNE set, evaluate on TEST set.
-    Saves baseline_results.csv and checkpoints.
+    Train baseline MLP on fractions of the fine-tuning set
+    and evaluate on the test set.
     """
+
+    set_seed(random_state)
+
     finetune_path = Path(finetune_path)
     test_path = Path(test_path)
     out_dir = Path(out_dir)
+
     _ensure_dir(out_dir)
     ckpt_dir = out_dir / "checkpoints"
     _ensure_dir(ckpt_dir)
@@ -158,21 +212,19 @@ def run_baseline(
     if proportions is None:
         proportions = np.linspace(0.1, 1.0, 10)
 
-    # Load
+    # Load data
     finetune_df = pd.read_parquet(finetune_path)
     test_df = pd.read_parquet(test_path)
 
-    # Build X,y (numeric only)
-    X_finetune_np, y_finetune_np = _build_Xy(finetune_df, label_col=label_col)
-    X_test_np, y_test_np = _build_Xy(test_df, label_col=label_col)
+    X_ft_np, y_ft_np = _build_Xy(finetune_df, label_col)
+    X_test_np, y_test_np = _build_Xy(test_df, label_col)
 
-    # Torch tensors
-    X_finetune = torch.tensor(X_finetune_np, dtype=torch.float32)
-    y_finetune = torch.tensor(y_finetune_np, dtype=torch.long)
-    X_test = torch.tensor(X_test_np, dtype=torch.float32)
-    y_test = torch.tensor(y_test_np, dtype=torch.long)
+    X_ft = torch.tensor(X_ft_np)
+    y_ft = torch.tensor(y_ft_np)
+    X_test = torch.tensor(X_test_np)
+    y_test = torch.tensor(y_test_np)
 
-    num_classes = int(len(np.unique(y_finetune_np)))
+    num_classes = int(len(np.unique(y_ft_np)))
 
     results = []
     best_acc = -1.0
@@ -180,68 +232,57 @@ def run_baseline(
 
     for p in proportions:
         p = float(p)
-        run_accs, run_f1s = [], []
+        accs, f1s = [], []
 
         if p >= 1.0:
-            # Full finetune set
-            for r in range(repeats):
-                acc, f1m, model = _single_run_train_eval(
-                    X_finetune, y_finetune, X_test, y_test,
-                    num_classes=num_classes,
-                    epochs=epochs, lr=lr, batch_size=batch_size,
-                    dropout=dropout, hidden1=hidden1, hidden2=hidden2,
-                )
-                run_accs.append(acc)
-                run_f1s.append(f1m)
-
-                ckpt = ckpt_dir / f"baseline_prop_100_run{r+1}.pth"
-                torch.save(model.state_dict(), ckpt)
-
-                if acc > best_acc:
-                    best_acc = acc
-                    best_ckpt = str(ckpt)
-
+            splits = [(np.arange(len(X_ft)), None)] * repeats
         else:
             splitter = StratifiedShuffleSplit(
                 n_splits=repeats,
                 train_size=p,
                 random_state=random_state + int(p * 1000),
             )
+            splits = splitter.split(X_ft_np, y_ft_np)
 
-            X_np = X_finetune_np
-            y_np = y_finetune_np
+        for r, (idx_train, _) in enumerate(splits, start=1):
+            acc, f1m, model = _train_and_evaluate(
+                X_ft[idx_train],
+                y_ft[idx_train],
+                X_test,
+                y_test,
+                num_classes,
+                epochs,
+                lr,
+                batch_size,
+                dropout,
+                hidden1,
+                hidden2,
+            )
 
-            for r, (idx_train, _) in enumerate(splitter.split(X_np, y_np), start=1):
-                X_sub = X_finetune[idx_train]
-                y_sub = y_finetune[idx_train]
+            accs.append(acc)
+            f1s.append(f1m)
 
-                acc, f1m, model = _single_run_train_eval(
-                    X_sub, y_sub, X_test, y_test,
-                    num_classes=num_classes,
-                    epochs=epochs, lr=lr, batch_size=batch_size,
-                    dropout=dropout, hidden1=hidden1, hidden2=hidden2,
-                )
-                run_accs.append(acc)
-                run_f1s.append(f1m)
+            ckpt = ckpt_dir / f"baseline_prop_{int(p*100):02d}_run{r}.pth"
+            torch.save(model.state_dict(), ckpt)
 
-                ckpt = ckpt_dir / f"baseline_prop_{int(p*100):02d}_run{r}.pth"
-                torch.save(model.state_dict(), ckpt)
+            if acc > best_acc:
+                best_acc = acc
+                best_ckpt = str(ckpt)
 
-                if acc > best_acc:
-                    best_acc = acc
-                    best_ckpt = str(ckpt)
-
-        row = {
+        results.append({
             "proportion": p,
             "repeats": repeats,
-            "mean_acc": float(np.mean(run_accs)),
-            "std_acc": float(np.std(run_accs)),
-            "mean_f1_macro": float(np.mean(run_f1s)),
-            "std_f1_macro": float(np.std(run_f1s)),
-        }
-        results.append(row)
+            "mean_acc": float(np.mean(accs)),
+            "std_acc": float(np.std(accs)),
+            "mean_f1_macro": float(np.mean(f1s)),
+            "std_f1_macro": float(np.std(f1s)),
+        })
 
-        print(f"Prop {p:.1f} -> Mean Acc = {row['mean_acc']:.4f} | Mean F1(macro) = {row['mean_f1_macro']:.4f}")
+        print(
+            f"Prop {p:.1f} | "
+            f"Acc = {results[-1]['mean_acc']:.4f} | "
+            f"F1 = {results[-1]['mean_f1_macro']:.4f}"
+        )
 
     results_df = pd.DataFrame(results).sort_values("proportion")
     csv_path = out_dir / "baseline_results.csv"
@@ -253,3 +294,57 @@ def run_baseline(
         "best_acc": float(best_acc),
         "out_dir": str(out_dir),
     }
+
+
+# ---------------------------------------------------------------------
+# Command-line entry point
+# ---------------------------------------------------------------------
+def main():
+    import argparse
+
+    parser = argparse.ArgumentParser(
+        description="Baseline MLP training for TCGA SSL project"
+    )
+
+    parser.add_argument("--finetune", required=True, help="finetune.parquet path")
+    parser.add_argument("--test", required=True, help="test.parquet path")
+    parser.add_argument("--out", required=True, help="Output directory")
+
+    parser.add_argument("--epochs", type=int, default=30)
+    parser.add_argument("--lr", type=float, default=5e-4)
+    parser.add_argument("--batch_size", type=int, default=64)
+    parser.add_argument("--dropout", type=float, default=0.3)
+    parser.add_argument("--hidden1", type=int, default=1024)
+    parser.add_argument("--hidden2", type=int, default=512)
+    parser.add_argument("--repeats", type=int, default=3)
+    parser.add_argument("--seed", type=int, default=42)
+
+    args = parser.parse_args()
+
+    result = run_baseline(
+        finetune_path=args.finetune,
+        test_path=args.test,
+        out_dir=args.out,
+        epochs=args.epochs,
+        lr=args.lr,
+        batch_size=args.batch_size,
+        dropout=args.dropout,
+        hidden1=args.hidden1,
+        hidden2=args.hidden2,
+        repeats=args.repeats,
+        random_state=args.seed,
+    )
+
+    # Save CLI config for reproducibility
+    config_path = Path(args.out) / "baseline_cli_config.json"
+    config_path.write_text(
+        json.dumps(vars(args), indent=2),
+        encoding="utf-8",
+    )
+
+    print("[Baseline] Finished successfully")
+    print(json.dumps(result, indent=2))
+
+
+if __name__ == "__main__":
+    main()

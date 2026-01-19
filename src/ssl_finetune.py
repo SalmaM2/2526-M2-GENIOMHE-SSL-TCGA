@@ -1,8 +1,11 @@
 # src/ssl_finetune.py
 
-import os
+from __future__ import annotations
+
 import json
+import random
 from pathlib import Path
+
 import numpy as np
 import pandas as pd
 
@@ -11,291 +14,218 @@ import torch.nn as nn
 import torch.optim as optim
 from torch.utils.data import DataLoader, TensorDataset
 
-try:
-    from sklearn.metrics import accuracy_score, f1_score
-    from sklearn.model_selection import StratifiedShuffleSplit
-except Exception as e:
-    raise ImportError(
-        "scikit-learn is required for ssl_finetune.py. "
-        "Install with: pip install scikit-learn"
-    ) from e
+from sklearn.model_selection import StratifiedShuffleSplit
+from sklearn.metrics import accuracy_score, f1_score
 
 
-def _set_seed(seed: int = 42):
-    import random
+# ============================================================
+# Reproducibility
+# ============================================================
+def set_seed(seed: int):
     random.seed(seed)
     np.random.seed(seed)
     torch.manual_seed(seed)
     torch.cuda.manual_seed_all(seed)
 
 
-def df_to_xy_tensor(df: pd.DataFrame, label_col: str = "y", drop_cols=("caseID", "cancer_type")):
+# ============================================================
+# Utilities
+# ============================================================
+def _ensure_dir(p: Path):
+    p.mkdir(parents=True, exist_ok=True)
+
+
+def build_Xy(df: pd.DataFrame, label_col: str):
     """
-    Converts a mapped dataframe to tensors:
-      X: float32 (all numeric features)
-      y: long (class indices)
-    We keep label_col, drop drop_cols if present.
+    Build X and y from mapped dataframe.
+    Drops metadata columns and keeps all remaining features.
     """
-    df = df.copy()
-
-    # y tensor
-    if label_col not in df.columns:
-        raise ValueError(f"label_col='{label_col}' not found in df columns.")
-
-    y = df[label_col]
-    if y.dtype == object:
-        # if user accidentally uses 'cancer_type', factorize
-        y, _ = pd.factorize(y)
-    y = torch.tensor(y.values, dtype=torch.long)
-
-    # X tensor
-    Xdf = df.drop(columns=[label_col], errors="ignore")
-    Xdf = Xdf.drop(columns=list(drop_cols), errors="ignore")
-    Xdf = Xdf.apply(pd.to_numeric, errors="coerce").fillna(0.0)
-    X = torch.tensor(Xdf.values, dtype=torch.float32)
-
+    X_df = df.drop(columns=["caseID", "cancer_type", label_col], errors="ignore")
+    X = X_df.to_numpy(dtype=np.float32)
+    y = df[label_col].to_numpy(dtype=np.int64)
     return X, y
 
 
-class SSLClassifier(nn.Module):
-    """
-    Encoder + small MLP head (baseline-like).
-    """
-    def __init__(self, encoder: nn.Module, latent_dim: int, num_classes: int,
-                 head_hidden: int = 256, dropout: float = 0.3, freeze_encoder: bool = True):
+# ============================================================
+# Classification head
+# ============================================================
+class ClassifierHead(nn.Module):
+    def __init__(self, in_dim: int, hidden: int, num_classes: int, dropout: float):
         super().__init__()
-        self.encoder = encoder
-        self.freeze_encoder = freeze_encoder
-
-        if freeze_encoder:
-            for p in self.encoder.parameters():
-                p.requires_grad = False
-
-        self.classifier = nn.Sequential(
-            nn.Linear(latent_dim, head_hidden),
+        self.net = nn.Sequential(
+            nn.Linear(in_dim, hidden),
             nn.ReLU(),
             nn.Dropout(dropout),
-            nn.Linear(head_hidden, num_classes),
+            nn.Linear(hidden, num_classes),
         )
 
     def forward(self, x):
-        if self.freeze_encoder:
-            with torch.no_grad():
-                z = self.encoder(x)
-        else:
-            z = self.encoder(x)
-        return self.classifier(z)
+        return self.net(x)
 
 
-def _train_one_model(
-    encoder: nn.Module,
-    X_train: torch.Tensor,
-    y_train: torch.Tensor,
-    X_test: torch.Tensor,
-    y_test: torch.Tensor,
-    num_classes: int,
-    epochs: int = 50,
-    batch_size: int = 128,
-    lr: float = 1e-3,
-    head_hidden: int = 256,
-    dropout: float = 0.3,
-    freeze_encoder: bool = True,
-):
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-
-    encoder = encoder.to(device)
-    if freeze_encoder:
-        encoder.eval()
-    else:
-        encoder.train()
-
-    X_train = X_train.to(device)
-    y_train = y_train.to(device)
-    X_test  = X_test.to(device)
-    y_test  = y_test.to(device)
-
-    # detect latent dim
-    with torch.no_grad():
-        latent_dim = encoder(X_train[:1]).shape[1]
-
-    model = SSLClassifier(
-        encoder=encoder,
-        latent_dim=latent_dim,
-        num_classes=num_classes,
-        head_hidden=head_hidden,
-        dropout=dropout,
-        freeze_encoder=freeze_encoder,
-    ).to(device)
-
-    loader = DataLoader(TensorDataset(X_train, y_train), batch_size=batch_size, shuffle=True)
-    opt = optim.Adam(model.parameters(), lr=lr)
-    loss_fn = nn.CrossEntropyLoss()
-
-    model.train()
-    for _ in range(epochs):
-        for xb, yb in loader:
-            opt.zero_grad()
-            logits = model(xb)
-            loss = loss_fn(logits, yb)
-            loss.backward()
-            opt.step()
-
-    # eval
-    model.eval()
-    with torch.no_grad():
-        preds = model(X_test).argmax(dim=1).detach().cpu().numpy()
-        true  = y_test.detach().cpu().numpy()
-
-    acc = accuracy_score(true, preds)
-    f1m = f1_score(true, preds, average="macro")
-    return acc, f1m, model
-
-
+# ============================================================
+# Fine-tuning (Experiment-aware, FIXED)
+# ============================================================
 def run_finetune(
     encoder: nn.Module,
     finetune_df: pd.DataFrame,
     test_df: pd.DataFrame,
-    label_col: str = "y",
-    proportions=None,
-    runs: int = 5,
-    epochs: int = 50,
-    batch_size: int = 128,
-    lr: float = 1e-3,
-    head_hidden: int = 256,
-    dropout: float = 0.3,
-    freeze_encoder: bool = True,
-    out_dir: str | Path = "data/results/ssl_finetune",
-    seed: int = 42,
-    print_every: int = 1,
+    label_col: str,
+    experiment: str,                 # "expA" or "expB"
+    proportions: list[float],
+    repeats: int,
+    epochs: int,
+    batch_size: int,
+    lr: float,
+    head_hidden: int,
+    dropout: float,
+    freeze_encoder: bool,
+    seed: int,
+    out_root: str | Path = "data/results",
 ):
     """
-    Proportions experiment:
-      - For each proportion p in [0.1..1.0], do 'runs' stratified subsamples from finetune_df (train set)
-      - Train on subsample, evaluate on test_df (fixed)
-      - Report mean Accuracy (primary) + mean Macro-F1 (secondary)
-      - Save checkpoints and best model (selected by Accuracy, tie-break by F1)
+    Fine-tune a pretrained SSL encoder for Experiment A or B.
     """
-    _set_seed(seed)
 
-    out_dir = Path(out_dir)
-    out_dir.mkdir(parents=True, exist_ok=True)
+    assert experiment in {"expA", "expB"}, "experiment must be 'expA' or 'expB'"
 
-    X_ft, y_ft = df_to_xy_tensor(finetune_df, label_col=label_col)
-    X_te, y_te = df_to_xy_tensor(test_df, label_col=label_col)
+    set_seed(seed)
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
-    # sanity: classes
-    num_classes = int(torch.unique(y_ft).numel())
+    # --------------------------------------------------------
+    # Output structure
+    # --------------------------------------------------------
+    out_dir = Path(out_root) / f"ssl_finetune_{experiment}"
+    mode = "freeze" if freeze_encoder else "unfreeze"
+    out_dir = out_dir / mode
+    _ensure_dir(out_dir)
 
-    mode = "frozen" if freeze_encoder else "unfrozen"
+    # --------------------------------------------------------
+    # Prepare data
+    # --------------------------------------------------------
+    X_ft_np, y_ft_np = build_Xy(finetune_df, label_col)
+    X_test_np, y_test_np = build_Xy(test_df, label_col)
 
-    if proportions is None:
-        proportions = np.linspace(0.1, 1.0, 10)
+    X_test = torch.tensor(X_test_np, dtype=torch.float32).to(device)
+    y_test = torch.tensor(y_test_np, dtype=torch.long).to(device)
 
-    X_np = X_ft.numpy()
-    y_np = y_ft.numpy()
+    num_classes = int(len(np.unique(y_ft_np)))
 
-    results = {}
-    best_acc = -1.0
-    best_f1 = -1.0
-    best_state = None
-    best_info = None
+    encoder = encoder.to(device)
+    encoder.eval()
 
+    if freeze_encoder:
+        for p in encoder.parameters():
+            p.requires_grad = False
+
+    # --------------------------------------------------------
+    # Infer encoder output dimension
+    # --------------------------------------------------------
+    with torch.no_grad():
+        dummy = torch.zeros(1, X_ft_np.shape[1], device=device)
+        encoder_dim = encoder(dummy).shape[1]
+
+    results = []
+
+    # --------------------------------------------------------
+    # Training loop
+    # --------------------------------------------------------
     for p in proportions:
-        p = float(p)
-        acc_list = []
-        f1_list = []
+        accs, f1s = [], []
 
-        if p == 1.0:
-            # Train multiple runs on full set (different shuffles)
-            for run_id in range(1, runs + 1):
-                acc, f1m, model = _train_one_model(
-                    encoder, X_ft, y_ft, X_te, y_te,
-                    num_classes=num_classes,
-                    epochs=epochs, batch_size=batch_size, lr=lr,
-                    head_hidden=head_hidden, dropout=dropout,
-                    freeze_encoder=freeze_encoder,
-                )
-                acc_list.append(acc)
-                f1_list.append(f1m)
-
-                ckpt = out_dir / f"ssl_prop_{int(p*100)}_run{run_id}_{mode}.pth"
-                torch.save(model.state_dict(), ckpt)
-
-                # BEST model selection: Accuracy primary, F1 tie-break
-                if (acc > best_acc) or (acc == best_acc and f1m > best_f1):
-                    best_acc, best_f1 = acc, f1m
-                    best_state = {k: v.cpu() for k, v in model.state_dict().items()}
-                    best_info = {"proportion": p, "run": run_id, "mode": mode, "acc": acc, "f1_macro": f1m}
-
+     
+        if p < 1.0:
+            splitter = StratifiedShuffleSplit(
+                n_splits=repeats,
+                train_size=p,
+                random_state=seed,
+            )
+            splits = splitter.split(X_ft_np, y_ft_np)
         else:
-            splitter = StratifiedShuffleSplit(n_splits=runs, train_size=p, random_state=seed)
+            # p == 1.0 → use FULL finetune set (old behavior)
+            splits = [(np.arange(len(X_ft_np)), None)]
 
-            for run_id, (idx, _) in enumerate(splitter.split(X_np, y_np), start=1):
-                X_sub = X_ft[idx]
-                y_sub = y_ft[idx]
+        for idx_train, _ in splits:
+            X_sub = torch.tensor(X_ft_np[idx_train], dtype=torch.float32).to(device)
+            y_sub = torch.tensor(y_ft_np[idx_train], dtype=torch.long).to(device)
 
-                acc, f1m, model = _train_one_model(
-                    encoder, X_sub, y_sub, X_te, y_te,
-                    num_classes=num_classes,
-                    epochs=epochs, batch_size=batch_size, lr=lr,
-                    head_hidden=head_hidden, dropout=dropout,
-                    freeze_encoder=freeze_encoder,
-                )
-                acc_list.append(acc)
-                f1_list.append(f1m)
+            head = ClassifierHead(
+                in_dim=encoder_dim,
+                hidden=head_hidden,
+                num_classes=num_classes,
+                dropout=dropout,
+            ).to(device)
 
-                ckpt = out_dir / f"ssl_prop_{int(p*100)}_run{run_id}_{mode}.pth"
-                torch.save(model.state_dict(), ckpt)
+            optimizer = optim.Adam(
+                list(head.parameters()) +
+                ([] if freeze_encoder else list(encoder.parameters())),
+                lr=lr,
+            )
+            loss_fn = nn.CrossEntropyLoss()
 
-                if (acc > best_acc) or (acc == best_acc and f1m > best_f1):
-                    best_acc, best_f1 = acc, f1m
-                    best_state = {k: v.cpu() for k, v in model.state_dict().items()}
-                    best_info = {"proportion": p, "run": run_id, "mode": mode, "acc": acc, "f1_macro": f1m}
+            loader = DataLoader(
+                TensorDataset(X_sub, y_sub),
+                batch_size=batch_size,
+                shuffle=True,
+            )
 
-        results[p] = {"acc": acc_list, "f1_macro": f1_list}
+            head.train()
+            if not freeze_encoder:
+                encoder.train()
 
-        if print_every and (int(round(p * 10)) % print_every == 0):
-            print(f"Prop {p:.1f} → Mean Acc = {np.mean(acc_list):.4f} | Mean F1(macro) = {np.mean(f1_list):.4f}")
+            for _ in range(epochs):
+                for xb, yb in loader:
+                    optimizer.zero_grad()
+                    with torch.set_grad_enabled(not freeze_encoder):
+                        z = encoder(xb)
+                    logits = head(z)
+                    loss = loss_fn(logits, yb)
+                    loss.backward()
+                    optimizer.step()
 
-    # Save best model
-    best_path = out_dir / f"best_model_{mode}.pth"
-    torch.save(best_state, best_path)
+            encoder.eval()
+            head.eval()
+            with torch.no_grad():
+                z_test = encoder(X_test)
+                preds = head(z_test).argmax(dim=1).cpu().numpy()
 
-    meta = {
-        "mode": mode,
-        "label_col": label_col,
-        "num_classes": num_classes,
+            accs.append(accuracy_score(y_test.cpu().numpy(), preds))
+            f1s.append(f1_score(y_test.cpu().numpy(), preds, average="macro"))
+
+        results.append({
+            "proportion": p,
+            "acc_mean": float(np.mean(accs)),
+            "acc_std": float(np.std(accs)),
+            "f1_macro_mean": float(np.mean(f1s)),
+            "f1_macro_std": float(np.std(f1s)),
+        })
+
+        print(
+            f"[Fine-tune {experiment} | {mode}] "
+            f"p={p:.1f} | acc={np.mean(accs):.4f} | f1={np.mean(f1s):.4f}"
+        )
+
+    # --------------------------------------------------------
+    # Save outputs
+    # --------------------------------------------------------
+    results_df = pd.DataFrame(results).sort_values("proportion")
+    results_df.to_csv(out_dir / "finetune_results.csv", index=False)
+
+    config = {
+        "experiment": experiment,
+        "freeze_encoder": freeze_encoder,
         "epochs": epochs,
         "batch_size": batch_size,
         "lr": lr,
         "head_hidden": head_hidden,
         "dropout": dropout,
         "seed": seed,
-        "best": best_info,
     }
-    with open(out_dir / f"best_model_{mode}.json", "w") as f:
-        json.dump(meta, f, indent=2)
 
-    # Save CSV summary (no plots here)
-    rows = []
-    for p, d in results.items():
-        row = {
-            "proportion": p,
-            "acc_mean": float(np.mean(d["acc"])),
-            "acc_std": float(np.std(d["acc"])),
-            "f1_macro_mean": float(np.mean(d["f1_macro"])),
-            "f1_macro_std": float(np.std(d["f1_macro"])),
-        }
-        for i, v in enumerate(d["acc"], start=1):
-            row[f"acc_run{i}"] = float(v)
-        for i, v in enumerate(d["f1_macro"], start=1):
-            row[f"f1_macro_run{i}"] = float(v)
-        rows.append(row)
+    with open(out_dir / "config.json", "w") as f:
+        json.dump(config, f, indent=2)
 
-    df_out = pd.DataFrame(rows).sort_values("proportion")
-    csv_path = out_dir / f"ssl_finetune_{mode}.csv"
-    df_out.to_csv(csv_path, index=False)
-
-    print(f"[best model saved] {best_path.name} | acc={best_acc:.4f} f1={best_f1:.4f}")
-    print(f"[saved csv] {csv_path}")
-    return {"best_model_path": str(best_path), "best": best_info, "csv": str(csv_path)}
+    return {
+        "out_dir": str(out_dir),
+        "results_csv": str(out_dir / "finetune_results.csv"),
+    }
